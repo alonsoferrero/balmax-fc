@@ -281,7 +281,7 @@ async function setPhoto(id,file){
     const side=Math.min(img.width,img.height), c=document.createElement('canvas'); c.width=c.height=192;
     c.getContext('2d').drawImage(img,(img.width-side)/2,(img.height-side)*.25,side,side,0,0,192,192); URL.revokeObjectURL(url);
     PH[phKey(player(id).name)]=c.toDataURL('image/jpeg',.8);
-    localStorage.setItem(PKEY,JSON.stringify(PH)); paintPhotos(); toast('Foto guardada');
+    localStorage.setItem(PKEY,JSON.stringify(PH)); paintPhotos(); toast('Foto guardada'); if(window.syncSoon) syncSoon();
   }catch(e){toast('No se ha podido guardar la foto');}
   render();
 }
@@ -295,6 +295,7 @@ function save(sync){
   if(sync) S.stamp=Date.now();
   try{localStorage.setItem(KEY,JSON.stringify(S));storageOk=true;}catch(e){storageOk=false;}
   if(sync) pushCloud();
+  if(window.syncSoon) syncSoon();
 }
 function pushCloud(){
   if(!cloud) return; clearTimeout(cloudTimer);
@@ -337,6 +338,7 @@ function viewHome(){
   const all=season(), best=k=>all.filter(p=>p[k]).sort((a,b)=>b[k]-a[k])[0];
   const leader=(title,p,k)=>`<div class="card"><span class="mut">${title}</span>${p?`${av({name:p.name,pos:[]},'xl')}<b>${esc(p.name)}</b><span class="mut">${p[k]} ${k==='g'?(p[k]===1?'gol':'goles'):(p[k]===1?'asistencia':'asistencias')}</span>`:'<i class="av xl">?</i><span class="mut">Sin datos</span>'}</div>`;
   return `<div class="hello"><span>Hola,</span><h1>${TEAM}</h1></div>${matchCard()}
+  ${window.shareCard?shareCard():''}
   <div class="stats"><div class="card"><span class="num">${rec.g}-${rec.y}-${rec.r}</span><span class="mut">G · E · P</span></div><div class="card"><span class="num">${gf}</span><span class="mut">goles a favor</span></div><div class="card"><span class="num">${gc}</span><span class="mut">en contra</span></div></div>
   <div class="leaders">${leader('⚽ Pichichi',best('g'),'g')}${leader('🅰️ Asistente',best('a'),'a')}</div>
   <h2>Actividad</h2><div class="list">${H.slice(0,10).map(h=>{const sc=h.score||[0,0],r=result(sc),goals=(h.goals||[]).filter(g=>!g.rival);
@@ -528,7 +530,8 @@ function sheetHTML(){
   const s=ui.sheet; if(!s) return '';
   let body='';
   const close='<button class="wide" style="margin-top:10px" data-a="close">Cancelar</button>';
-  if(s.kind==='confirm') body=`<h2 style="margin-top:0">${esc(s.title)}</h2><p>${esc(s.text)}</p><button class="pri wide big" style="margin-top:12px" data-a="ok">${esc(s.ok)}</button>${close}`;
+  if(s.kind==='pin') body=`<h2 style="margin-top:0">Clave del equipo</h2><p class="mut">Solo para quien apunta los partidos.</p><input id="pin" type="password" autocomplete="off" aria-label="Clave del equipo" style="width:100%;min-height:52px;border:1px solid var(--line);border-radius:12px;background:var(--card);padding:8px 12px;margin:10px 0"><button class="pri wide big" data-a="pinOk">Entrar</button>${close}`;
+  else if(s.kind==='confirm') body=`<h2 style="margin-top:0">${esc(s.title)}</h2><p>${esc(s.text)}</p><button class="pri wide big" style="margin-top:12px" data-a="ok">${esc(s.ok)}</button>${close}`;
   else if(s.kind==='goal'){
     const m=S.match, on=compute(m,s.t).slots, list=m.players.slice().sort((a,b)=>on.includes(b.id)-on.includes(a.id));
     const pick=(a,skip)=>list.filter(p=>p.id!==skip).map(p=>`<button class="item" data-a="${a}" data-v="${p.id}">${av(p)}<span class="grow"><b>${esc(p.name)}</b><span class="mut">${on.includes(p.id)?'En el campo':'Banquillo'}</span></span></button>`).join('');
@@ -741,6 +744,78 @@ addEventListener('scroll',()=>document.body.classList.toggle('scrolled',scrollY>
 if(!window.claude&&'serviceWorker' in navigator&&location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(()=>{});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();if(S.match&&S.match.startedAt!=null)keepAwake();}});
 paintPhotos(); tick(); render();
+</script>
+<script id="sync">
+/* Datos compartidos con Supabase. Sin url y clave pública, la app funciona igual pero solo en este móvil. */
+const SB={url:'',key:''};
+(()=>{
+  if(window.claude||!SB.url||!SB.key) return;
+  const K='minutosF7.sync';
+  let C={pin:'',base:{},dev:uid(),live:null}, busy=false, again=false, timer=null, ok=null;
+  try{C=Object.assign(C,JSON.parse(localStorage.getItem(K)));}catch(e){}
+  const keep=()=>{try{localStorage.setItem(K,JSON.stringify(C));}catch(e){}};
+  const head={apikey:SB.key,Authorization:'Bearer '+SB.key,'Content-Type':'application/json'};
+  const write=async(key,value,pin)=>{const r=await fetch(SB.url+'/rest/v1/rpc/bal_write',{method:'POST',headers:head,body:JSON.stringify({p_pin:pin||C.pin,p_key:key,p_value:value})});
+    if(!r.ok){const e=new Error('escritura');e.pin=/clave/.test(await r.text());throw e;}};
+  /* JSON con claves ordenadas: la base de datos no conserva el orden */
+  const canon=v=>JSON.stringify(v,(k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(n=>[n,x[n]])):x);
+  const local=()=>{const o={};S.history.forEach(h=>o['match:'+h.id]=h);if(S.roster.length)o.roster=S.roster;Object.entries(PH).forEach(([n,v])=>o['photo:'+n]=v);return o;};
+  function apply(o){
+    S.history=Object.keys(o).filter(k=>k.startsWith('match:')).map(k=>o[k]).sort((a,b)=>b.date-a.date);
+    if(o.roster) S.roster=o.roster;
+    PH={};Object.keys(o).filter(k=>k.startsWith('photo:')).forEach(k=>PH[k.slice(6)]=o[k]);
+    try{localStorage.setItem(PKEY,JSON.stringify(PH));localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}
+    paintPhotos();
+  }
+  const liveNow=()=>{const m=S.match;return m&&!m.done&&(m.acc||m.startedAt!=null)?{dev:C.dev,vs:m.vs||'',score:tally(m.goals||[]),acc:m.acc,startedAt:m.startedAt,brk:!!m.brk,cap:m.second?m.duration:m.duration/2}:null;};
+  /* Fusión a tres bandas: lo que yo no he tocado desde la última vez se toma de la nube; lo que sí, se sube. */
+  async function sync(){
+    if(busy){again=true;return;} busy=true;
+    try{
+      const r=await fetch(SB.url+'/rest/v1/kv?select=key,value',{headers:head,cache:'no-store'});
+      if(!r.ok) throw new Error('lectura');
+      const remote={};(await r.json()).forEach(x=>remote[x.key]=x.value);
+      const mine=local(), merged={}, send=[];
+      for(const k of new Set([...Object.keys(remote),...Object.keys(mine),...Object.keys(C.base)])){
+        if(k==='live'||k==='ping') continue;
+        const l=mine[k]===undefined?undefined:canon(mine[k]), b=C.base[k], rv=remote[k]===undefined?undefined:canon(remote[k]);
+        const changed=C.pin ? (l!==b && !(b===undefined&&rv!==undefined)) : (b===undefined&&rv===undefined&&l!==undefined);
+        const v=changed?mine[k]:remote[k];
+        if(v!==undefined) merged[k]=v;
+        if(changed&&C.pin&&l!==rv) send.push([k,v===undefined?null:v]);
+      }
+      const before=canon(mine);
+      if(canon(merged)!==before) apply(merged);
+      C.base={};for(const k in remote) if(k!=='live'&&k!=='ping') C.base[k]=canon(remote[k]);
+      for(const [k,v] of send){await write(k,v);if(v===null)delete C.base[k];else C.base[k]=canon(v);}
+      C.live=remote.live||null;
+      if(C.pin){const lv=liveNow();
+        if(lv&&canon(lv)!==canon(C.live)){await write('live',lv);C.live=lv;}
+        else if(!lv&&C.live&&C.live.dev===C.dev){await write('live',null);C.live=null;}}
+      ok=true;
+    }catch(e){ok=false;if(e.pin){C.pin='';toast('Clave incorrecta');}}
+    keep();busy=false;
+    if(ui.tab!=='roster'&&!ui.sheet&&!(document.activeElement&&/INPUT|SELECT/.test(document.activeElement.tagName))) render();
+    if(again){again=false;sync();}
+  }
+  window.syncSoon=()=>{clearTimeout(timer);timer=setTimeout(sync,700);};
+  window.shareCard=()=>{
+    const l=C.live, other=l&&l.dev!==C.dev&&!(S.match&&!S.match.done);
+    const t=other?Math.min(l.cap,l.acc+(l.startedAt!=null?Math.max(0,Date.now()-l.startedAt):0)):0;
+    return `${other?`<div class="card navy"><span class="label">🔴 En directo · ${l.brk?'Descanso':l.startedAt!=null?'En juego':'En pausa'}</span>${teams(l.vs,l.score)}<div class="big-time">${mmss(t)}</div></div>`:''}
+    <div class="card row"><span class="grow mut">${ok===false?'⚠️ Sin conexión con el equipo':C.pin?'✅ Compartiendo con el equipo':'👀 Viendo los datos del equipo'}</span>${C.pin?'<button data-a="pinOff">Salir</button>':'<button data-a="pinAsk">Soy quien apunta</button>'}</div>`;
+  };
+  A.pinAsk=()=>{ui.sheet={kind:'pin'};};
+  A.pinOff=()=>{C.pin='';keep();};
+  A.pinOk=async()=>{const pin=document.getElementById('pin').value.trim();if(!pin)return;
+    try{await write('ping',null,pin);C.pin=pin;keep();ui.sheet=null;toast('Ya compartes con el equipo');sync();}
+    catch(e){toast(e.pin?'Clave incorrecta':'No hay conexión');}
+    render();};
+  setInterval(()=>{if(!document.hidden)sync();},10000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync();});
+  addEventListener('online',sync);
+  sync();
+})();
 </script>
 </body>
 </html>
